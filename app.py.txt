@@ -1,0 +1,247 @@
+from dataclasses import dataclass
+from typing import List, Dict, Optional, Tuple
+import streamlit as st
+
+# --------------------------
+# 1. Core Data Models
+# --------------------------
+@dataclass
+class Transaction:
+    tx_id: str
+    port: str
+    direction: str
+    vessel_type: str
+    gt: int
+    loa: float
+    cargo: str
+    cargo_class: str
+    quantity_mt: float
+    handling_method: str
+
+@dataclass
+class TariffBand:
+    band_id: str
+    metric: str
+    min_val: int
+    max_val: int
+
+@dataclass
+class TariffItem:
+    tariff_id: str
+    authority: str
+    charge_name: str
+    rate: float
+    unit: str
+    applies_to: str
+    port_scope: str
+    formula_type: str
+    applicable_band: Optional[str] = None
+    min_charge: Optional[float] = None
+    effective_date: str = "2025-01-01"
+
+@dataclass
+class Rule:
+    rule_id: str
+    description: str
+    tariff_id: str
+    conditions: Dict
+
+# --------------------------
+# 2. Standard Test Data (Ghana Maritime Tariffs)
+# --------------------------
+TARIFF_BANDS = [
+    TariffBand("GT01", "gt", 0, 5000),
+    TariffBand("GT02", "gt", 5001, 10000),
+    TariffBand("GT03", "gt", 10001, 20000),
+    TariffBand("GT04", "gt", 20001, 30000),
+    TariffBand("GT05", "gt", 30001, 999999),
+]
+
+TARIFFS = [
+    TariffItem(
+        "GPHA-VC-001", "GPHA", "Port Dues", 0.35, "USD/GT", "Vessel", "All",
+        formula_type="per_unit", applicable_band="GT05"
+    ),
+    TariffItem(
+        "GPHA-CC-002", "GPHA", "Dry Bulk Cargo Handling", 1.20, "USD/MT", "Cargo", "Takoradi",
+        formula_type="per_quantity"
+    ),
+    TariffItem(
+        "GMA-SL-003", "GMA", "Maritime Safety Levy", 0.15, "USD/GT", "Vessel", "All",
+        formula_type="per_unit", applicable_band="GT05"
+    ),
+    TariffItem(
+        "GPHA-LD-004", "GPHA", "Light Dues", 0.08, "USD/GT", "Vessel", "All",
+        formula_type="per_unit"
+    ),
+    TariffItem(
+        "GPHA-OV-005", "GPHA", "Overtime Service Charge", 250.00, "USD/hour", "Service", "All",
+        formula_type="fixed", min_charge=250.00
+    ),
+    TariffItem(
+        "GPHA-PA-006", "GPHA", "Passenger Service Levy", 5.00, "USD/pax", "Passenger", "All",
+        formula_type="per_unit"
+    ),
+]
+
+RULES = [
+    Rule("R001", "Port Dues apply to all vessels at all ports", "GPHA-VC-001", {"port": "any", "direction": "any"}),
+    Rule("R002", "Dry bulk handling for Takoradi imports", "GPHA-CC-002", 
+         {"port": "Takoradi", "direction": "Import", "cargo_class": "Dry Bulk"}),
+    Rule("R003", "Safety Levy for vessels over 30,000 GT", "GMA-SL-003", {"gt_min": 30000}),
+    Rule("R004", "Light Dues for all vessels", "GPHA-LD-004", {"port": "any"}),
+    Rule("R005", "Overtime only if service is confirmed", "GPHA-OV-005", {"service_confirmed": True}),
+]
+
+CARGO_HIERARCHY = {
+    "Clinker": "Dry Bulk", "Bauxite": "Dry Bulk", "Manganese Ore": "Dry Bulk",
+    "Grain": "Dry Bulk", "Fuel Oil": "Liquid Bulk", "LPG": "Liquid Bulk",
+    "General Cargo": "Breakbulk", "Empty Containers": "Containerized"
+}
+
+# --------------------------
+# 3. Core Engine Functions
+# --------------------------
+def classify_input(
+    port: str, direction: str, vessel_type: str, gt: int,
+    cargo: str, quantity_mt: float, loa: float = 225.0
+) -> Transaction:
+    """Build standardized transaction profile"""
+    return Transaction(
+        tx_id=f"TX-{st.session_state.get('tx_count', 1):06d}",
+        port=port, direction=direction, vessel_type=vessel_type,
+        gt=gt, loa=loa, cargo=cargo,
+        cargo_class=CARGO_HIERARCHY.get(cargo, "General Cargo"),
+        quantity_mt=quantity_mt, handling_method="Conveyor"
+    )
+
+def match_band(metric: str, value: int) -> Optional[str]:
+    """Map value to correct tariff band"""
+    for band in TARIFF_BANDS:
+        if band.metric == metric and band.min_val <= value <= band.max_val:
+            return band.band_id
+    return None
+
+def evaluate_rules(tx: Transaction, service_confirmed: bool = False) -> List[Tuple]:
+    """Match applicable rules and tariffs with confidence levels"""
+    results = []
+    applied_tariff_ids = []
+
+    for rule in RULES:
+        cond = rule.conditions
+        match = True
+
+        if "port" in cond and cond["port"] != "any" and tx.port != cond["port"]:
+            match = False
+        if "direction" in cond and cond["direction"] != "any" and tx.direction != cond["direction"]:
+            match = False
+        if "cargo_class" in cond and tx.cargo_class != cond["cargo_class"]:
+            match = False
+        if "gt_min" in cond and tx.gt < cond["gt_min"]:
+            match = False
+        if "service_confirmed" in cond and not service_confirmed:
+            match = False
+
+        if match:
+            tariff = next(t for t in TARIFFS if t.tariff_id == rule.tariff_id)
+            confidence = "Confirmed" if "service_confirmed" not in cond else "Conditional"
+            results.append((rule, tariff, confidence, "Matched all applicable conditions"))
+            applied_tariff_ids.append(tariff.tariff_id)
+
+    # Mark non-applicable tariffs
+    for tariff in TARIFFS:
+        if tariff.tariff_id not in applied_tariff_ids:
+            results.append((None, tariff, "Not Applicable", "Failed rule conditions or irrelevant to this port call"))
+
+    return results
+
+def calculate_charge(tx: Transaction, tariff: TariffItem) -> Tuple[float, str]:
+    """Calculate amount using standardized formula templates"""
+    formula_text = ""
+    amount = 0.0
+
+    if tariff.formula_type == "per_unit":
+        amount = tx.gt * tariff.rate
+        formula_text = f"{tx.gt:,} GT × {tariff.rate} {tariff.unit}"
+    elif tariff.formula_type == "per_quantity":
+        amount = tx.quantity_mt * tariff.rate
+        formula_text = f"{tx.quantity_mt:,} MT × {tariff.rate} {tariff.unit}"
+    elif tariff.formula_type == "fixed":
+        amount = tariff.rate
+        formula_text = f"Fixed rate: {tariff.rate} {tariff.unit}"
+
+    if tariff.min_charge and amount < tariff.min_charge:
+        amount = tariff.min_charge
+        formula_text += f" | Applied minimum charge: {tariff.min_charge} USD"
+
+    return round(amount, 2), formula_text
+
+# --------------------------
+# 4. Web Test Interface
+# --------------------------
+st.set_page_config(page_title="Maritime Tariff Tester", layout="wide")
+st.title("🚢 Ghana Maritime Tariff Reasoning Prototype")
+st.subheader("Test accurate, explainable tariff calculations for port calls")
+
+# Input Section
+with st.expander("📝 Enter Port Call Details", expanded=True):
+    col1, col2 = st.columns(2)
+    with col1:
+        port = st.selectbox("Port", ["Takoradi", "Tema"])
+        direction = st.selectbox("Direction", ["Import", "Export", "Transit"])
+        vessel_type = st.selectbox("Vessel Type", ["Bulk Carrier", "Container Ship", "Tanker", "General Cargo"])
+        gt = st.number_input("Gross Tonnage (GT)", min_value=1, value=36780)
+    with col2:
+        cargo = st.selectbox("Cargo Type", list(CARGO_HIERARCHY.keys()))
+        quantity_mt = st.number_input("Cargo Quantity (MT)", min_value=1, value=50000)
+        service_confirmed = st.checkbox("Overtime / Extra Service Confirmed")
+
+# Run Calculation
+if st.button("🔍 Calculate Tariffs"):
+    if "tx_count" not in st.session_state:
+        st.session_state.tx_count = 1
+    else:
+        st.session_state.tx_count += 1
+
+    # Step 1: Classify transaction
+    tx = classify_input(port, direction, vessel_type, gt, cargo, quantity_mt)
+    st.success(f"✅ Transaction Profile Generated: {tx.tx_id}")
+    st.json(tx.__dict__, expanded=False)
+
+    # Step 2: Match bands & rules
+    matched_band = match_band("gt", tx.gt)
+    st.info(f"📏 GT Band Matched: {matched_band}")
+
+    matches = evaluate_rules(tx, service_confirmed)
+
+    # Step 3: Generate results
+    st.subheader("📋 Tariff Breakdown & Audit Trail")
+    total_confirmed = 0.0
+    total_conditional = 0.0
+
+    for rule, tariff, confidence, reason in matches:
+        with st.container(border=True):
+            col_a, col_b = st.columns([3, 1])
+            with col_a:
+                st.markdown(f"**{tariff.charge_name}** — *{tariff.tariff_id}*")
+                st.caption(f"Issuing Authority: {tariff.authority} | Status: **{confidence}**")
+                st.write(f"Reason: {reason}")
+            with col_b:
+                if confidence in ["Confirmed", "Conditional"]:
+                    amt, formula = calculate_charge(tx, tariff)
+                    st.write(f"**USD {amt:,}**")
+                    st.caption(f"Formula: {formula}")
+                    if confidence == "Confirmed":
+                        total_confirmed += amt
+                    else:
+                        total_conditional += amt
+                else:
+                    st.write("—")
+
+    # Final Summary
+    st.divider()
+    st.subheader("💰 Total Summary")
+    st.info(f"Confirmed Mandatory Charges: **USD {total_confirmed:,}**")
+    if total_conditional > 0:
+        st.warning(f"Potential Conditional Charges: **USD {total_conditional:,}** (apply only if service is used)")
+    st.success(f"Total Estimated Cost: **USD {total_confirmed + total_conditional:,}**")
